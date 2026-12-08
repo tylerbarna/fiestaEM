@@ -47,7 +47,14 @@ class ArnettModel(AnalyticalModel):
     _log10_eps_ni = jnp.log10(3.90e10)
     _log10_eps_co = jnp.log10(6.78e9)
 
-    def __init__(self, filters, times=None, modified=False, name: str | None = None):
+    def __init__(
+        self,
+        filters,
+        times=None,
+        modified=False,
+        name: str | None = None,
+        temperature_floor: float | None = None,
+    ):
         self.modified = modified
         if modified:
             self.parameter_names = ["tau_m", "log10_mni", "v_phot", "t_0"]
@@ -56,7 +63,12 @@ class ArnettModel(AnalyticalModel):
         if times is None:
             times = jnp.geomspace(0.1, 60.0, 100)
         self._gl_nodes, self._gl_weights = _gauss_legendre_nodes_weights()
-        super().__init__(name or type(self).__name__, filters, times)
+        super().__init__(
+            name or type(self).__name__,
+            filters,
+            times,
+            temperature_floor=temperature_floor,
+        )
 
     def compute_log10_lbol_rphot(self, x, t_days):
         tau_m = x["tau_m"]                          # days
@@ -384,18 +396,35 @@ class CSMInteractionModel(AnalyticalModel):
             + jnp.power(10.0, log10_term2 - log10_max_rc))
         log10_radius_csm = log10_rc_inner / (3.0 - eta)
 
-        # r_photosphere = |(-2(1-eta)/(3*kappa*qq) + R_csm^(1-eta))^(1/(1-eta))|
-        # term_a = -2(1-eta)/(3*kappa*qq) [negative]
-        # term_b = R_csm^(1-eta) [positive]
+        # Photospheric radius from tau(R_ph) = int_{R_ph}^{R_csm} kappa * q * r^{-eta} dr = 2/3
+        # (Chatzopoulos, Wheeler & Vinko 2012, ApJ 746, 121, Eq. 8):
+        #   R_ph^{1 - eta} = R_csm^{1 - eta} - 2*(1 - eta) / (3 * kappa * qq)
+        # Note the sign of -2*(1 - eta)/(3*kappa*qq):
+        #   - eta < 1 (1 - eta > 0): R_ph^{1-eta} = b - |a| < b  => R_ph < R_csm
+        #   - eta > 1 (1 - eta < 0): R_ph^{1-eta} = b + |a| > b  => R_ph < R_csm (negative exponent)
         log10_abs_a = (jnp.log10(2.0 * jnp.abs(1.0 - eta) / 3.0)
                        - log10_kappa - log10_qq)
         log10_b = (1.0 - eta) * log10_radius_csm
-        # r_ph_inner = term_b - |term_a| (since term_a is negative)
-        # Use log-sub: log10(b-a) = log10(b) + log10(1 - a/b)
-        ratio = jnp.power(10.0, log10_abs_a - log10_b)
-        ratio = jnp.minimum(ratio, 0.999)  # ensure positive result
-        log10_rph_inner = log10_b + jnp.log10(1.0 - ratio)
-        log10_r_ph = log10_rph_inner / (1.0 - eta)
+        thin_shell = (eta < 1.0) & (log10_abs_a >= log10_b)
+        safe_diff = jnp.where(thin_shell, -10.0, jnp.minimum(log10_abs_a - log10_b, 0.0))
+        ratio_sub = jnp.minimum(jnp.power(10.0, safe_diff), 0.999999)
+        log10_rph_sub = log10_b + jnp.log10(1.0 - ratio_sub)
+        log10_max_ab = jnp.maximum(log10_b, log10_abs_a)
+        log10_rph_add = log10_max_ab + jnp.log10(
+            jnp.power(10.0, log10_b - log10_max_ab)
+            + jnp.power(10.0, log10_abs_a - log10_max_ab)
+        )
+        log10_rph_inner = jnp.where(eta > 1.0, log10_rph_add, log10_rph_sub)
+        log10_r_ph_raw = jnp.where(
+            thin_shell,
+            log10_r0 + 1e-5,
+            log10_rph_inner / (1.0 - eta),
+        )
+        log10_r_ph = jnp.clip(
+            log10_r_ph_raw,
+            log10_r0 + 1e-5,
+            log10_radius_csm,
+        )
 
 
         # Optically thick CSM mass:

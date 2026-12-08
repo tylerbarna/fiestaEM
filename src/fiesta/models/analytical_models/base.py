@@ -408,13 +408,15 @@ class AnalyticalModel(FiestaModel):
     # -- filter management ---------------------------------------------------
 
     def _on_filters_changed(self):
-        """Build a log-spaced frequency grid spanning all loaded filters."""
+        """Build a log-spaced rest-frame frequency grid spanning loaded filters up to high z."""
         if len(self.Filters) == 0:
             return
         nu_min = min(F.nus[0] for F in self.Filters)
         nu_max = max(F.nus[-1] for F in self.Filters)
+        # Extend rest-frame nu_max by 6x so nus_obs = nus / (1 + z) covers observer bandpasses
+        # out to z <= 5 without zero-flux boundary clipping.
         self._nus = jnp.logspace(jnp.log10(nu_min * 0.95),
-                                 jnp.log10(nu_max * 1.05), 100)
+                                 jnp.log10(nu_max * 6.0), 200)
 
     # -- physics (to be overridden) ------------------------------------------
 
@@ -444,8 +446,8 @@ class AnalyticalModel(FiestaModel):
         # Temperature from Stefan-Boltzmann: T = (L / (4 pi R^2 sigma))^{1/4}
         log10_T = 0.25 * (log10_L - _LOG10_4PI - 2.0 * log10_R - _LOG10_SIGMASB)
 
-        # Apply temperature floor if set (branch-free for JIT)
-        if self.temperature_floor is not None:
+        # Apply temperature floor if set and positive (branch-free for JIT; <= 0 disables floor)
+        if self.temperature_floor is not None and self.temperature_floor > 0.0:
             log10_T_floor = jnp.log10(self.temperature_floor)
             below_floor = log10_T < log10_T_floor
             log10_T = jnp.where(below_floor, log10_T_floor, log10_T)

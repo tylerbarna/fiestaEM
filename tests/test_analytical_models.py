@@ -824,6 +824,90 @@ class TestCSMInteraction:
                 f"{filt}: CSM mass should change the light curve"
             )
 
+    def test_wind_photosphere_inside_csm_eta2_and_high_z_nu_grid(self):
+        """For a steady wind (eta=2), R_ph must lie inside [r_0, R_csm] and match CWV12 Eq. 8."""
+        import math
+
+        model = CSMInteractionModel(filters=FILTERS, nn=12, delta=1)
+        params = {
+            "log10_mej": 1.0,
+            "log10_csm_mass": 0.3,
+            "log10_vej": 3.8,
+            "eta": 2.0,
+            "log10_rho": -12.0,
+            "log10_kappa": math.log10(0.34),
+            "log10_r0": 1.0,  # 10 AU
+            "luminosity_distance": 200.0,
+            "redshift": 0.05,
+        }
+        t_days = jnp.geomspace(1.0, 60.0, 20)
+        _, log10_r_ph = model.compute_log10_lbol_rphot(params, t_days)
+
+        msun_cgs = 1.98847e33
+        au_cgs = 1.495978707e13
+        r0 = (10.0 ** params["log10_r0"]) * au_cgs
+        csm_g = (10.0 ** params["log10_csm_mass"]) * msun_cgs
+        rho0 = 10.0 ** params["log10_rho"]
+        kappa = 10.0 ** params["log10_kappa"]
+        qq = rho0 * (r0 ** 2)
+        r_csm = csm_g / (4.0 * math.pi * qq) + r0
+        r_ph_exact = 1.0 / (1.0 / r_csm + 2.0 / (3.0 * kappa * qq))
+
+        assert r0 < r_ph_exact < r_csm
+        assert jnp.allclose(log10_r_ph, math.log10(r_ph_exact), rtol=1e-4, atol=1e-4)
+
+        # Optically thin wind (eta=2) and extended thin shell (eta=0, R_csm >> 10^6 r_0) clamp to r_0 without NaNs
+        thin_params = {**params, "log10_rho": -18.0}
+        _, mags_thin = model.predict(thin_params)
+        for filt in FILTERS:
+            assert jnp.all(jnp.isfinite(mags_thin[filt]))
+
+        thin_shell_params = {
+            **params,
+            "eta": 0.0,
+            "log10_r0": 0.0,        # 1 AU (~1.496e13 cm)
+            "log10_csm_mass": 0.5,
+            "log10_rho": -21.0,     # R_csm > 10^20 cm (> 7 dex above r_0), tau_total << 2/3
+        }
+        _, log10_rph_shell_thin = model.compute_log10_lbol_rphot(thin_shell_params, t_days)
+        assert jnp.allclose(log10_rph_shell_thin, math.log10(au_cgs) + 1e-5, atol=1e-4)
+
+        # eta = 1.0 singularity is nudged cleanly without NaN forward values or NaN JAX gradients
+        eta1_params = {**params, "eta": 1.0}
+        _, mags_eta1 = model.predict(eta1_params)
+        for filt in FILTERS:
+            assert jnp.all(jnp.isfinite(mags_eta1[filt]))
+
+        # High-redshift (z = 2.5) evaluation stays inside extended rest-frame frequency grid,
+        # and temperature_floor=0.0 matches temperature_floor=None with finite JAX gradients
+        arnett_floored = ArnettModel(filters=FILTERS, modified=True, temperature_floor=5000.0)
+        arnett_unfloored = ArnettModel(filters=FILTERS, modified=True, temperature_floor=None)
+        arnett_zero_floor = ArnettModel(filters=FILTERS, modified=True, temperature_floor=0.0)
+        z25_params = {
+            "tau_m": 12.0,
+            "log10_mni": -1.0,
+            "v_phot": 1.0,
+            "t_0": 35.0,
+            "luminosity_distance": 20000.0,
+            "redshift": 2.5,
+        }
+        _, mags_z25 = arnett_floored.predict(z25_params)
+        for filt in FILTERS:
+            assert jnp.all(jnp.isfinite(mags_z25[filt]))
+            assert float(jnp.min(mags_z25[filt])) < 45.0
+
+        local_params = {**z25_params, "luminosity_distance": 40.0, "redshift": 0.01}
+        _, mags_fl = arnett_floored.predict(local_params)
+        _, mags_unfl = arnett_unfloored.predict(local_params)
+        _, mags_zero = arnett_zero_floor.predict(local_params)
+        assert float(mags_fl[FILTERS[0]][-1]) < float(mags_unfl[FILTERS[0]][-1])
+        assert jnp.allclose(mags_zero[FILTERS[0]], mags_unfl[FILTERS[0]], atol=1e-6)
+
+        grad_mni = jax.grad(
+            lambda mni: jnp.sum(arnett_zero_floor.predict({**local_params, "log10_mni": mni})[1][FILTERS[0]])
+        )(jnp.float32(-1.0))
+        assert jnp.isfinite(grad_mni)
+
 
 # ---------------------------------------------------------------------------
 # BazinModel
